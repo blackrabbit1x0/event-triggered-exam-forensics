@@ -1,0 +1,263 @@
+{
+  "name": "Exam Evidence Processor",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "exam-evidence",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "d4f1a2b3-1001-4e8a-b100-000000000001",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "webhookId": "d4f1a2b3-9999-4e8a-b100-000000000099"
+    },
+    {
+      "parameters": {
+        "fileName": "={{ '/tmp/' + ($binary.data.fileName || 'received') + '.' + ($binary.data.fileExtension || 'zip') }}",
+        "dataPropertyName": "data"
+      },
+      "id": "d4f1a2b3-1001-4e8a-b100-000000000002",
+      "name": "Save ZIP to Disk",
+      "type": "n8n-nodes-base.writeBinaryFile",
+      "typeVersion": 1,
+      "position": [440, 300]
+    },
+    {
+      "parameters": {
+        "operation": "decompress",
+        "binaryPropertyName": "data",
+        "outputPrefix": "extracted"
+      },
+      "id": "d4f1a2b3-1001-4e8a-b100-000000000003",
+      "name": "Extract Archive",
+      "type": "n8n-nodes-base.compression",
+      "typeVersion": 1,
+      "position": [640, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst output = [];\n\nfor (const item of items) {\n  const binaryKeys = Object.keys(item.binary || {});\n  for (const key of binaryKeys) {\n    const info = item.binary[key];\n    output.push({\n      json: {\n        fileName: info.fileName || key\n      },\n      binary: {\n        data: item.binary[key]\n      }\n    });\n  }\n}\n\nreturn output;"
+      },
+      "id": "d4f1a2b3-1001-4e8a-b100-000000000006",
+      "name": "Split Extracted Files",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [840, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst textExts = ['txt', 'log', 'md', 'csv', 'json', 'xml', 'html', 'htm', 'yaml', 'yml'];\n\nlet combinedContent = '';\nlet textFileCount = 0;\n\nfor (let i = 0; i < items.length; i++) {\n  const fileName = items[i].json.fileName || '';\n  const ext = fileName.split('.').pop().toLowerCase();\n\n  if (textExts.includes(ext)) {\n    const buffer = await this.helpers.getBinaryDataBuffer(i, 'data');\n    let text;\n    if (buffer.length > 1 && buffer[0] === 0xFF && buffer[1] === 0xFE) {\n      text = buffer.toString('utf16le').replace(/^\\uFEFF/, '').replace(/\\0/g, '');\n    } else {\n      text = buffer.toString('utf-8').replace(/\\0/g, '');\n    }\n    combinedContent += `----- START ${fileName} -----\\n`;\n    combinedContent += text;\n    if (!text.endsWith('\\n')) combinedContent += '\\n';\n    combinedContent += `----- END ${fileName} -----\\n\\n`;\n    textFileCount++;\n  }\n}\n\nconst output = items.map(item => ({\n  json: item.json,\n  binary: item.binary\n}));\n\nif (combinedContent) {\n  const combinedBuffer = Buffer.from(combinedContent, 'utf-8');\n  const binaryData = await this.helpers.prepareBinaryData(\n    combinedBuffer,\n    'combined_evidence.txt',\n    'text/plain'\n  );\n  output.push({\n    json: {\n      fileName: 'combined_evidence.txt',\n      isCombined: true,\n      textFilesIncluded: textFileCount\n    },\n    binary: {\n      data: binaryData\n    }\n  });\n}\n\nreturn output;"
+      },
+      "id": "d4f1a2b3-1001-4e8a-b100-000000000008",
+      "name": "Combine Text Files",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1060, 160]
+    },
+    {
+      "parameters": {
+        "jsCode": "const OCR_KEY = 'K88226938388957';\nconst imgExts = ['png', 'jpg', 'jpeg'];\nconst items = $input.all();\nconst output = [];\n\nfor (let i = 0; i < items.length; i++) {\n  const name = (items[i].json.fileName || '').split('/').pop();\n  const ext = name.split('.').pop().toLowerCase();\n  if (!imgExts.includes(ext)) continue;\n\n  try {\n    const buf = await this.helpers.getBinaryDataBuffer(i, 'data');\n    const b64 = buf.toString('base64');\n    const mime = ext === 'jpg' ? 'jpeg' : ext;\n    const resp = await this.helpers.httpRequest({\n      method: 'POST',\n      url: 'https://api.ocr.space/parse/image',\n      headers: { 'apikey': OCR_KEY, 'Content-Type': 'application/x-www-form-urlencoded' },\n      body: 'base64Image=' + encodeURIComponent('data:image/' + mime + ';base64,' + b64) + '&language=eng&isOverlayRequired=false'\n    });\n    let fullText = '';\n    if (resp.ParsedResults && resp.ParsedResults.length > 0) {\n      fullText = resp.ParsedResults.map(r => r.ParsedText).join('\\n');\n    }\n    const lines = fullText.split('\\n').map(l => l.trim()).filter(l => l);\n    const timestamps = [];\n    const entries = [];\n    const dateHeaders = [];\n    const junkWords = ['gmail','chrome','skidrow','torrent','youtube','canva','game3','all bookmarks','history','chrome history','tabs from','delete browsing','search history','by date','by group','your google','myactivity','have other forms','browsing history'];\n    for (const line of lines) {\n      if (/^(Yesterday|Today|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)/i.test(line) && /\\d{4}/.test(line)) {\n        dateHeaders.push(line);\n        continue;\n      }\n      if (/^\\d{1,2}:\\d{2}\\s*(AM|PM)$/i.test(line)) {\n        timestamps.push(line);\n        continue;\n      }\n      if (line.length < 5) continue;\n      const lower = line.toLowerCase();\n      if (junkWords.some(j => lower.startsWith(j) || lower === j)) continue;\n      if (/^[A-Z@CQMOe]{1,2}$/.test(line)) continue;\n      if (/\\.(com|org|net|io|co|chat|dev|edu|gov|me|app|info|tv)\\b/i.test(line)) {\n        entries.push(line);\n      }\n    }\n    const result = [];\n    for (const dh of dateHeaders) { result.push(dh); }\n    if (dateHeaders.length > 0) result.push('');\n    const count = Math.min(timestamps.length, entries.length);\n    for (let j = 0; j < count; j++) {\n      result.push(timestamps[j].padEnd(10) + ' | ' + entries[j]);\n    }\n    for (let j = count; j < entries.length; j++) {\n      result.push('           | ' + entries[j]);\n    }\n    const extracted = result.length > 1 ? result.join('\\n') : '(No history entries found)\\n\\nFull OCR:\\n' + fullText;\n    const histBin = await this.helpers.prepareBinaryData(Buffer.from(extracted, 'utf-8'), name + '.history.txt', 'text/plain');\n    output.push({\n      json: { fileName: name + '.history.txt', type: 'image_analysis', sourceImage: name, analysisText: extracted },\n      binary: { data: histBin }\n    });\n  } catch (err) {\n    const errText = '(OCR failed: ' + err.message + ')';\n    const errBin = await this.helpers.prepareBinaryData(Buffer.from(errText, 'utf-8'), name + '.history.txt', 'text/plain');\n    output.push({\n      json: { fileName: name + '.history.txt', type: 'image_analysis', sourceImage: name, analysisText: errText },\n      binary: { data: errBin }\n    });\n  }\n}\n\nif (output.length === 0) {\n  const noBin = await this.helpers.prepareBinaryData(Buffer.from('No images found', 'utf-8'), 'no_images.txt', 'text/plain');\n  output.push({ json: { fileName: 'no_images.txt', type: 'no_images' }, binary: { data: noBin } });\n}\n\nreturn output;"
+      },
+      "id": "d4f1a2b3-1001-4e8a-b100-000000000010",
+      "name": "OCR Extract History",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1060, 440]
+    },
+    {
+      "parameters": {
+        "mode": "append"
+      },
+      "id": "d4f1a2b3-1001-4e8a-b100-000000000011",
+      "name": "Merge Results",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [1280, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nlet textEvidence = '';\nconst imageAnalyses = [];\nconst output = [];\n\nfor (let i = 0; i < items.length; i++) {\n  const name = (items[i].json.fileName || '').split('/').pop();\n  if (name === 'combined_evidence.txt') {\n    try {\n      const buf = await this.helpers.getBinaryDataBuffer(i, 'data');\n      textEvidence = buf.toString('utf-8');\n    } catch (e) {}\n  }\n  if (items[i].json.type === 'image_analysis') {\n    imageAnalyses.push({\n      sourceImage: items[i].json.sourceImage || 'unknown',\n      text: items[i].json.analysisText || '(no text)'\n    });\n  }\n  if (items[i].json.type !== 'no_images') {\n    output.push({ json: items[i].json, binary: items[i].binary });\n  }\n}\n\nconst rl = [];\nrl.push('================================================================');\nrl.push('       EXAM EVIDENCE - COMBINED ANALYSIS REPORT');\nrl.push('       Generated: ' + new Date().toISOString());\nrl.push('================================================================');\nrl.push('');\nrl.push('================================================================');\nrl.push('       SECTION 1: TEXT FILE EVIDENCE');\nrl.push('================================================================');\nrl.push('');\nrl.push(textEvidence || '(No text evidence found)');\nrl.push('');\nrl.push('================================================================');\nrl.push('       SECTION 2: BROWSER HISTORY (from Screenshots)');\nrl.push('================================================================');\nrl.push('');\nif (imageAnalyses.length > 0) {\n  for (const ia of imageAnalyses) {\n    rl.push('----- ' + ia.sourceImage + ' -----');\n    rl.push(ia.text);\n    rl.push('----- END ' + ia.sourceImage + ' -----');\n    rl.push('');\n  }\n} else {\n  rl.push('(No image analysis available)');\n  rl.push('');\n}\nrl.push('================================================================');\nrl.push('                   END OF REPORT');\nrl.push('================================================================');\nconst report = rl.join('\\n');\n\nconst reportBin = await this.helpers.prepareBinaryData(Buffer.from(report, 'utf-8'), 'exam_analysis_report.txt', 'text/plain');\noutput.push({\n  json: { fileName: 'exam_analysis_report.txt', type: 'final_report' },\n  binary: { data: reportBin }\n});\n\nreturn output;"
+      },
+      "id": "d4f1a2b3-1001-4e8a-b100-000000000012",
+      "name": "Create Final Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1500, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const Q = String.fromCharCode(34);\nconst esc = s => String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');\nconst items = $input.all();\nconst allEntries = [];\nlet studentName = 'N/A', studentId = 'N/A', examDate = '';\nlet processLines = [], clipText = '';\n\nfunction readText(buf) {\n  if (buf.length > 1 && buf[0] === 0xFF && buf[1] === 0xFE) {\n    return buf.toString('utf16le').replace(/^\\uFEFF/, '').replace(/\\0/g, '').replace(/\\r/g, '');\n  }\n  return buf.toString('utf-8').replace(/\\0/g, '').replace(/\\r/g, '');\n}\n\nfor (let i = 0; i < items.length; i++) {\n  const fname = (items[i].json.fileName || '').split('/').pop();\n  if (fname === 'student_info.txt') {\n    try {\n      const t = readText(await this.helpers.getBinaryDataBuffer(i, 'data'));\n      const nm = t.match(/Student\\s*Name\\s*[:\\s]+(.+)/i);\n      const sid = t.match(/Student\\s*ID\\s*[:\\s]+(.+)/i);\n      const ts = t.match(/Timestamp\\s*[:\\s]+(.+)/i);\n      if (nm) studentName = nm[1].trim();\n      if (sid) studentId = sid[1].trim();\n      if (ts) examDate = ts[1].trim();\n    } catch(e) {}\n  }\n  if (fname === 'processes.txt') {\n    try { processLines = readText(await this.helpers.getBinaryDataBuffer(i, 'data')).split('\\n').filter(l => l.trim()).slice(0, 30); } catch(e) {}\n  }\n  if (fname === 'clipboard.txt') {\n    try { clipText = readText(await this.helpers.getBinaryDataBuffer(i, 'data')).substring(0, 300); } catch(e) {}\n  }\n  if (items[i].json.type === 'image_analysis') {\n    const at = items[i].json.analysisText || '';\n    const src = items[i].json.sourceImage || '';\n    for (const line of at.split('\\n')) {\n      const p = line.split(' | ');\n      if (p.length >= 2) {\n        const ts = p[0].trim();\n        const rest = p.slice(1).join(' | ').trim();\n        const w = rest.split(/\\s+/);\n        const domain = w.pop() || '';\n        const title = w.join(' ') || rest;\n        if (/\\d/.test(ts)) allEntries.push({ts, title, domain, src});\n      }\n    }\n  }\n}\n\nconst catKw = {\n  'AI Tools': ['chatgpt','openai','uncensored','hackerai','claude','perplexity','bard','copilot'],\n  'Search': ['google.com','bing.com','yahoo.com','duckduckgo'],\n  'Email': ['gmail','mail.google','outlook'],\n  'Streaming': ['youtube','twitch','netflix','cricwatch','aniwatch'],\n  'File Sharing': ['gofile','bowfile','doodrive','mega','drive.google']\n};\nconst catCol = {'AI Tools':'#dc3545','Search':'#007bff','Email':'#17a2b8','Streaming':'#6f42c1','File Sharing':'#fd7e14','Other':'#6c757d'};\nconst cats = {};\nfor (const c in catKw) cats[c] = 0;\ncats['Other'] = 0;\nconst flagged = [];\nfor (const e of allEntries) {\n  let cat = 'Other';\n  const l = (e.domain + ' ' + e.title).toLowerCase();\n  for (const c in catKw) { if (catKw[c].some(k => l.includes(k))) { cat = c; break; } }\n  cats[cat]++; e.cat = cat;\n  if (cat === 'AI Tools' || cat === 'Streaming' || cat === 'File Sharing') flagged.push(e);\n}\nconst aiCount = cats['AI Tools'] || 0;\nconst streamCount = cats['Streaming'] || 0;\nconst shareCount = cats['File Sharing'] || 0;\nconst riskScore = aiCount * 3 + streamCount + shareCount;\nlet risk = 'LOW', rCol = '#155724', rBg = '#d4edda';\nif (riskScore >= 4 || aiCount >= 2) { risk = 'HIGH'; rCol = '#721c24'; rBg = '#f8d7da'; }\nelse if (riskScore >= 1) { risk = 'MEDIUM'; rCol = '#856404'; rBg = '#fff3cd'; }\nconst total = allEntries.length;\nconst maxC = Math.max(...Object.values(cats), 1);\nconst now = new Date().toLocaleString();\n\nlet rows = '';\nfor (const e of allEntries) {\n  const co = catCol[e.cat] || '#6c757d';\n  rows += '<tr><td>' + esc(e.ts) + '</td><td>' + esc(e.title) + '</td><td><code>' + esc(e.domain) + '</code></td><td><span style=' + Q + 'background:' + co + ';color:#fff;padding:2px 8px;border-radius:10px;font-size:11px' + Q + '>' + esc(e.cat) + '</span></td></tr>';\n}\nlet bars = '';\nfor (const c in cats) {\n  if (!cats[c]) continue;\n  const pct = Math.round(cats[c] / maxC * 100);\n  bars += '<div style=' + Q + 'margin:6px 0;display:flex;align-items:center' + Q + '><span style=' + Q + 'width:100px;font-size:13px;flex-shrink:0' + Q + '>' + c + '</span><div style=' + Q + 'background:' + (catCol[c]||'#6c757d') + ';height:26px;width:' + pct + '%;min-width:40px;border-radius:4px;color:#fff;font-size:12px;line-height:26px;padding:0 10px' + Q + '>' + cats[c] + '</div></div>';\n}\nlet fRows = '';\nif (flagged.length) {\n  for (const f of flagged) fRows += '<tr style=' + Q + 'background:#fff3cd' + Q + '><td>' + esc(f.ts) + '</td><td>' + esc(f.title) + '</td><td>' + esc(f.domain) + '</td></tr>';\n}\nlet procRows = '';\nconst suspKw = ['chatgpt','telegram','whatsapp','discord','signal','cheat'];\nfor (const pl of processLines) {\n  const isSusp = suspKw.some(k => pl.toLowerCase().includes(k));\n  procRows += '<tr' + (isSusp ? ' style=' + Q + 'background:#fff3cd;font-weight:bold' + Q : '') + '><td>' + esc(pl) + '</td></tr>';\n}\n\nconst css = '* { margin:0; padding:0; box-sizing:border-box; }' +\n'body { font-family: Segoe UI, Roboto, sans-serif; background: #f4f6f9; color: #333; }' +\n'.hd { background: linear-gradient(135deg, #1a237e, #283593); color: #fff; padding: 30px 40px; }' +\n'.hd h1 { font-size: 22px; margin-bottom: 4px; }' +\n'.hd p { opacity: .8; font-size: 13px; }' +\n'.ct { max-width: 1100px; margin: 0 auto; padding: 20px; }' +\n'.cds { display: flex; gap: 15px; margin: 20px 0; flex-wrap: wrap; }' +\n'.cd { flex: 1; min-width: 160px; background: #fff; border-radius: 8px; padding: 20px; box-shadow: 0 2px 8px rgba(0,0,0,.08); }' +\n'.cd h3 { font-size: 11px; color: #888; text-transform: uppercase; margin-bottom: 8px; letter-spacing: 1px; }' +\n'.cd .v { font-size: 28px; font-weight: 700; }' +\n'.sec { background: #fff; border-radius: 8px; padding: 25px; margin: 20px 0; box-shadow: 0 2px 8px rgba(0,0,0,.08); }' +\n'.sec h2 { font-size: 17px; margin-bottom: 15px; padding-bottom: 10px; border-bottom: 2px solid #eee; }' +\n'table { width: 100%; border-collapse: collapse; font-size: 13px; }' +\n'th { background: #f8f9fa; text-align: left; padding: 10px; font-weight: 600; border-bottom: 2px solid #dee2e6; }' +\n'td { padding: 8px 10px; border-bottom: 1px solid #f0f0f0; }' +\n'tr:hover { background: #f8f9fa; }' +\n'code { background: #e9ecef; padding: 2px 6px; border-radius: 3px; font-size: 12px; }' +\n'.ft { text-align: center; padding: 20px; color: #aaa; font-size: 11px; margin-top: 30px; }' +\n'@media print { body { background: #fff; } .cd, .sec { box-shadow: none; border: 1px solid #ddd; } }';\n\nconst html = '<!DOCTYPE html><html lang=' + Q + 'en' + Q + '><head><meta charset=' + Q + 'UTF-8' + Q + '><title>Exam Misconduct Report</title><style>' + css + '</style></head><body>' +\n'<div class=' + Q + 'hd' + Q + '><h1>Exam Misconduct Evidence Report</h1><p>Generated: ' + esc(now) + ' | Student: ' + esc(studentName) + ' (' + esc(studentId) + ')</p></div>' +\n'<div class=' + Q + 'ct' + Q + '>' +\n'<div class=' + Q + 'cds' + Q + '>' +\n'<div class=' + Q + 'cd' + Q + '><h3>Student</h3><div class=' + Q + 'v' + Q + ' style=' + Q + 'font-size:16px' + Q + '>' + esc(studentName) + '<br><small style=' + Q + 'color:#999;font-size:12px' + Q + '>ID: ' + esc(studentId) + (examDate ? '<br>' + esc(examDate) : '') + '</small></div></div>' +\n'<div class=' + Q + 'cd' + Q + '><h3>Total Activities</h3><div class=' + Q + 'v' + Q + '>' + total + '</div></div>' +\n'<div class=' + Q + 'cd' + Q + '><h3>AI Tools Detected</h3><div class=' + Q + 'v' + Q + ' style=' + Q + 'color:#dc3545' + Q + '>' + (cats['AI Tools']||0) + '</div></div>' +\n'<div class=' + Q + 'cd' + Q + '><h3>Risk Level</h3><div class=' + Q + 'v' + Q + '><span style=' + Q + 'background:' + rBg + ';color:' + rCol + ';padding:6px 16px;border-radius:6px;font-size:20px' + Q + '>' + risk + '</span></div></div>' +\n'</div>' +\n'<div class=' + Q + 'sec' + Q + '><h2>Activity by Category</h2>' + bars + '</div>' +\n(flagged.length ? '<div class=' + Q + 'sec' + Q + ' style=' + Q + 'border-left:4px solid #dc3545' + Q + '><h2 style=' + Q + 'color:#dc3545' + Q + '>Flagged Activities (' + flagged.length + ')</h2><table><tr><th>Time</th><th>Activity</th><th>Domain</th></tr>' + fRows + '</table></div>' : '') +\n'<div class=' + Q + 'sec' + Q + '><h2>Browsing Timeline (' + total + ' entries)</h2>' +\n(total ? '<table><tr><th>Time</th><th>Activity</th><th>Domain</th><th>Category</th></tr>' + rows + '</table>' : '<p style=' + Q + 'color:#999' + Q + '>No browsing entries found.</p>') + '</div>' +\n'<div class=' + Q + 'sec' + Q + '><h2>Evidence Summary</h2>' +\n'<h3 style=' + Q + 'font-size:14px;margin:10px 0 5px' + Q + '>Clipboard Content</h3><pre style=' + Q + 'background:#f8f9fa;padding:10px;border-radius:4px;font-size:12px;overflow-x:auto;white-space:pre-wrap' + Q + '>' + esc(clipText || '(empty)') + '</pre>' +\n'<h3 style=' + Q + 'font-size:14px;margin:15px 0 5px' + Q + '>Running Processes (' + processLines.length + ')</h3>' +\n(processLines.length ? '<table><tr><th>Process</th></tr>' + procRows + '</table>' : '<p style=' + Q + 'color:#999' + Q + '>No process data.</p>') +\n'</div>' +\n'<div class=' + Q + 'sec' + Q + '><h2>Risk Assessment</h2>' +\n'<div style=' + Q + 'background:' + rBg + ';color:' + rCol + ';padding:20px;border-radius:8px;font-size:15px' + Q + '>' +\n'<strong>Risk Level: ' + risk + '</strong><br><br>' +\n'AI/cheating tools: <strong>' + aiCount + '</strong> | Streaming: <strong>' + streamCount + '</strong> | File sharing: <strong>' + shareCount + '</strong><br>' +\n'Total browsing activities: <strong>' + total + '</strong> | Risk score: <strong>' + riskScore + '</strong> (AI x3 + Streaming x1 + FileShare x1)<br>' +\n(flagged.length ? 'Flagged sites: ' + flagged.map(f => esc(f.domain)).join(', ') + '<br>' : '') +\n(risk === 'HIGH' ? 'High-risk activity detected. AI tools or excessive non-exam browsing found. Requires immediate review.' : risk === 'MEDIUM' ? 'Moderate risk. Streaming or file sharing activity detected during exam. Manual review recommended.' : 'No suspicious activity detected. Low risk of misconduct.') +\n'</div></div>' +\n'</div>' +\n'<div class=' + Q + 'ft' + Q + '>Exam Misconduct Evidence Report | Confidential | Automated Evidence Processor</div>' +\n'</body></html>';\n\nconst htmlBin = await this.helpers.prepareBinaryData(Buffer.from(html, 'utf-8'), 'exam_report.html', 'text/html');\nconst output = items.map(item => ({ json: item.json, binary: item.binary }));\noutput.push({\n  json: { fileName: 'exam_report.html', type: 'html_report', studentName, studentId, htmlBody: html },\n  binary: { data: htmlBin }\n});\nreturn output;"
+      },
+      "id": "d4f1a2b3-1001-4e8a-b100-000000000013",
+      "name": "Generate HTML Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1720, 300]
+    },
+    {
+      "parameters": {
+        "fileName": "={{ '/tmp/' + $json.fileName }}",
+        "dataPropertyName": "data"
+      },
+      "id": "d4f1a2b3-1001-4e8a-b100-000000000007",
+      "name": "Save Extracted Files",
+      "type": "n8n-nodes-base.writeBinaryFile",
+      "typeVersion": 1,
+      "position": [1940, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nlet htmlBody = '', studentName = 'N/A', studentId = 'N/A';\n\nfor (const item of items) {\n  if (item.json.type === 'html_report') {\n    htmlBody = item.json.htmlBody || '';\n    studentName = item.json.studentName || 'N/A';\n    studentId = item.json.studentId || 'N/A';\n    break;\n  }\n}\n\nif (!htmlBody) {\n  for (let i = 0; i < items.length; i++) {\n    const fname = (items[i].json.fileName || '').split('/').pop();\n    if (fname === 'exam_report.html') {\n      try {\n        const buf = await this.helpers.getBinaryDataBuffer(i, 'data');\n        htmlBody = buf.toString('utf-8');\n      } catch(e) {}\n    }\n  }\n}\n\nreturn [{\n  json: {\n    studentName,\n    studentId,\n    htmlBody: htmlBody || '<html><body><h1>Report not available</h1></body></html>'\n  }\n}];"
+      },
+      "id": "d4f1a2b3-1001-4e8a-b100-000000000014",
+      "name": "Prepare Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2160, 300]
+    },
+    {
+      "parameters": {
+        "fromEmail": "xuyash55@gmail.com",
+        "toEmail": "xuyash55@gmail.com",
+        "subject": "={{ 'Exam Misconduct Report - ' + $json.studentName + ' (' + $json.studentId + ')' }}",
+        "emailType": "html",
+        "html": "={{ $json.htmlBody }}",
+        "options": {}
+      },
+      "id": "d4f1a2b3-1001-4e8a-b100-000000000015",
+      "name": "Send Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [2380, 300],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const webhookItem = $('Webhook').first();\nconst zipFilename = webhookItem.binary?.data?.fileName || 'unknown.zip';\nconst savedItems = $('Save Extracted Files').all();\nconst savedFiles = savedItems.map(item => item.json.fileName);\nconst hasReport = savedFiles.some(f => f && f.includes('exam_report.html'));\nconst emailInput = $input.first();\nconst emailOk = !!(emailInput.json?.accepted || emailInput.json?.messageId);\n\nreturn [{\n  json: {\n    success: true,\n    zipFilename,\n    totalFilesSaved: savedFiles.length,\n    savedFiles,\n    htmlReportGenerated: hasReport,\n    htmlReportPath: '/tmp/exam_report.html',\n    emailSent: emailOk,\n    emailTo: 'xuyash55@gmail.com',\n    savedTo: '/tmp/',\n    timestampReceived: new Date().toISOString(),\n    message: 'ZIP processed: evidence analyzed, HTML report generated' + (emailOk ? ', email sent' : ', email not configured')\n  }\n}];"
+      },
+      "id": "d4f1a2b3-1001-4e8a-b100-000000000004",
+      "name": "Summarize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2600, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "firstIncomingItem",
+        "options": {}
+      },
+      "id": "d4f1a2b3-1001-4e8a-b100-000000000005",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2820, 300]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          { "node": "Save ZIP to Disk", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Save ZIP to Disk": {
+      "main": [
+        [
+          { "node": "Extract Archive", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Extract Archive": {
+      "main": [
+        [
+          { "node": "Split Extracted Files", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Split Extracted Files": {
+      "main": [
+        [
+          { "node": "Combine Text Files", "type": "main", "index": 0 },
+          { "node": "OCR Extract History", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Combine Text Files": {
+      "main": [
+        [
+          { "node": "Merge Results", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "OCR Extract History": {
+      "main": [
+        [
+          { "node": "Merge Results", "type": "main", "index": 1 }
+        ]
+      ]
+    },
+    "Merge Results": {
+      "main": [
+        [
+          { "node": "Create Final Report", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Create Final Report": {
+      "main": [
+        [
+          { "node": "Generate HTML Report", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Generate HTML Report": {
+      "main": [
+        [
+          { "node": "Save Extracted Files", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Save Extracted Files": {
+      "main": [
+        [
+          { "node": "Prepare Email", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Prepare Email": {
+      "main": [
+        [
+          { "node": "Send Email", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Send Email": {
+      "main": [
+        [
+          { "node": "Summarize", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Summarize": {
+      "main": [
+        [
+          { "node": "Respond to Webhook", "type": "main", "index": 0 }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}
